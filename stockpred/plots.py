@@ -6,6 +6,7 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
 from .config import FEATURE_LABELS
+from .evaluate import NAIVE
 
 # Same colorblind-safe colors as the dashboard
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a"]
@@ -23,8 +24,8 @@ def prediction_figure(predictions: pd.DataFrame) -> Figure:
     """Actual vs predicted close over the test period."""
     fig = Figure(figsize=(10, 4.5), layout="constrained")
     ax = fig.subplots()
-    for column, color in zip(predictions, SERIES):
-        ax.plot(predictions.index, predictions[column], label=NAMES.get(column, column), color=color, linewidth=1.5)
+    for (column, label), color in zip(NAMES.items(), SERIES):
+        ax.plot(predictions.index, predictions[column], label=label, color=color, linewidth=1.5)
     ax.set(title="Actual vs predicted close (test period)", ylabel="Close")
     ax.legend()
     ax.grid(alpha=0.3)
@@ -47,8 +48,9 @@ def sentiment_figure(data: pd.DataFrame) -> Figure:
 
 
 def comparison_figure(comparison: pd.DataFrame) -> Figure:
-    """MAE, RMSE and R² for each model, with and without sentiment features."""
-    table = comparison.pivot(index="model", columns="features", values=["MAE", "RMSE", "R2"])
+    """MAE, RMSE and R² for each model, with and without sentiment features, next to the naive baseline."""
+    baseline = comparison[comparison["model"] == NAIVE].iloc[0]
+    table = comparison[comparison["model"] != NAIVE].pivot(index="model", columns="features", values=["MAE", "RMSE", "R2"])
     fig = Figure(figsize=(12, 4), layout="constrained")
     axes = fig.subplots(1, 3)
     for ax, metric in zip(axes, ["MAE", "RMSE", "R2"]):
@@ -58,8 +60,9 @@ def comparison_figure(comparison: pd.DataFrame) -> Figure:
             bars = ax.bar([x + i * width for x in range(len(values))], values[variant], width, label=variant, color=SERIES[i])
             ax.bar_label(bars, fmt="%.3f", fontsize=8)
         ax.set_xticks([x + width * (len(values.columns) - 1) / 2 for x in range(len(values))], values.index)
+        ax.axhline(baseline[metric], color="black", linestyle="--", linewidth=1, label="naive baseline")
         ax.set_title("R²" if metric == "R2" else metric)
-    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncols=2)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncols=3)
     fig.suptitle("Model comparison on the test period")
     return fig
 

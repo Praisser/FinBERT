@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
-from .config import TARGET, TEST_FRACTION, VAL_FRACTION, WINDOW
+from .config import FOLDS, MIN_TEST_DAYS, TARGET, TEST_FRACTION, VAL_FRACTION, WALK_FORWARD_FRACTION, WARMUP_ROWS, WINDOW
 
 
 @dataclass
@@ -21,6 +21,8 @@ class SequenceData:
     y_test: np.ndarray
     X_latest: np.ndarray    # the most recent window, used for the next-day forecast
     test_rows: np.ndarray   # dataset row of the last day in each test window
+    x_mean: np.ndarray      # scaling of the features, fitted on the training rows
+    x_std: np.ndarray
     y_mean: float
     y_std: float
 
@@ -29,15 +31,48 @@ class SequenceData:
         return y_scaled * self.y_std + self.y_mean
 
 
-def prepare(data: pd.DataFrame, features: list[str]) -> SequenceData:
+def final_split(n: int) -> tuple[int, int, int]:
+    """Where training, validation and test end, for n samples in time order. The test period is the most recent."""
+    n_test, n_val = int(n * TEST_FRACTION), int(n * VAL_FRACTION)
+    return n - n_val - n_test, n - n_test, n
+
+
+def walk_forward_splits(n: int) -> list[tuple[int, int, int]]:
+    """Splits for walk-forward validation: FOLDS consecutive test blocks that together cover the
+    last WALK_FORWARD_FRACTION of the samples. Each block is predicted from everything before it."""
+    edges = np.linspace(n * (1 - WALK_FORWARD_FRACTION), n, FOLDS + 1).round().astype(int).tolist()
+    return [(start - int(start * VAL_FRACTION), start, end) for start, end in zip(edges, edges[1:])]
+
+
+def require_enough_days(trading_days: int, splits=None) -> None:
+    """Stop with a clear message if a test period would be too short to mean anything.
+
+    `trading_days` counts days with prices, before the warm-up rows are left out. `splits`
+    turns a number of samples into (train end, validation end, test end) tuples.
+    """
+    splits = splits or (lambda n: [final_split(n)])
+    samples = max(trading_days - WARMUP_ROWS - WINDOW, 0)
+    shortest = min(end - start for _, start, end in splits(samples))
+    if shortest < MIN_TEST_DAYS:
+        raise ValueError(
+            f"Not enough history: {trading_days} trading days leave a test period of {shortest} days, "
+            f"and at least {MIN_TEST_DAYS} are needed. Choose a longer date range."
+        )
+
+
+def count_samples(data: pd.DataFrame) -> int:
+    """Number of input windows whose next-day return is known."""
+    return int(data[TARGET].iloc[WINDOW - 1 :].notna().sum())
+
+
+def prepare(data: pd.DataFrame, features: list[str], split: tuple[int, int, int] | None = None) -> SequenceData:
+    """`split` gives the sample numbers where training, validation and test end; by default the final split."""
     X = data[features].to_numpy(np.float64)
     y = data[TARGET].to_numpy(np.float64)
 
     window_ends = np.arange(WINDOW - 1, len(data))
     labelled = window_ends[~np.isnan(y[window_ends])]
-    n_test = int(len(labelled) * TEST_FRACTION)
-    n_val = int(len(labelled) * VAL_FRACTION)
-    train, val, test = np.split(labelled, [len(labelled) - n_val - n_test, len(labelled) - n_test])
+    train, val, test, _ = np.split(labelled, split or final_split(len(labelled)))
 
     # Fit scalers on training rows only, so nothing leaks from the future.
     scaler = StandardScaler().fit(X[: train[-1] + 1])
@@ -56,5 +91,6 @@ def prepare(data: pd.DataFrame, features: list[str]) -> SequenceData:
         X_test=take(test), y_test=y_scaled[test],
         X_latest=take(window_ends[-1:]),
         test_rows=test,
+        x_mean=scaler.mean_, x_std=scaler.scale_,
         y_mean=float(y_mean), y_std=float(y_std),
     )

@@ -26,8 +26,8 @@ STAGES = [
     ("Feature engineering", "Technical indicators: returns, RSI, MACD, moving averages and volume."),
     ("Data integration", "Headlines are matched to the trading session they could affect and averaged into a daily score."),
     ("Pre-processing", "30-day sliding windows, a time-ordered 70/15/15 split, and scaling fitted on training data only."),
-    ("Training and tuning", "LSTM and Transformer networks, each tuned with a grid search on validation loss."),
-    ("Evaluation", "MAE, RMSE and R² on unseen test data, with and without news sentiment."),
+    ("Training and tuning", "LSTM and Transformer networks, tuned with a grid search on validation loss, then averaged over five random starts."),
+    ("Evaluation", "MAE, RMSE and R² on unseen test data, with and without news sentiment, judged against a naive baseline."),
     ("Explainability", "SHAP measures how much each feature moved every prediction."),
 ]
 

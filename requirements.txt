@@ -1,12 +1,14 @@
-numpy
-pandas
-requests
-yfinance
-scikit-learn
-torch
-transformers
-shap
-streamlit
-plotly
-matplotlib
-notebook
+# Lowest and highest versions are tested; requirements.lock has the exact ones used for the results.
+numpy>=2.1,<3
+pandas>=2.2.3,<4
+scipy>=1.14,<2
+requests>=2.32,<3
+yfinance>=1.0,<2
+scikit-learn>=1.5,<2
+torch>=2.6,<3
+transformers>=4.50,<6
+shap>=0.47,<1
+streamlit>=1.56,<2
+plotly>=6.0,<8
+matplotlib>=3.9,<4
+notebook>=7.2,<8

@@ -1,0 +1,10 @@
+line-length = 140
+target-version = "py312"
+extend-exclude = ["*.ipynb"]
+
+[lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = [
+    "B905",  # zip() without strict= is fine here
+    "E501",  # long HTML and Markdown strings read better unbroken
+]

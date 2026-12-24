@@ -6,6 +6,7 @@ news sentiment, model comparison and SHAP explanations.
 
 import json
 import logging
+from datetime import date, timedelta
 from html import escape
 
 import pandas as pd
@@ -13,15 +14,15 @@ import streamlit as st
 
 from dashboard import about, charts, ui
 from dashboard.ui import day, pct, short_day
-from stockpred import db, ingest
-from stockpred.config import ARTIFACTS_DIR, HISTORY_YEARS, LIVE_REFRESH_SECONDS
+from stockpred import db, evaluate, ingest
+from stockpred.config import ARTIFACTS_DIR, HISTORY_YEARS, LIVE_REFRESH_SECONDS, MAX_MISSING_NEWS, MIN_HISTORY_DAYS, SEEDS, SIGNIFICANCE
 from stockpred.models import MODELS
 from stockpred.pipeline import run
 
 st.set_page_config(page_title="Stock Price Prediction", page_icon=":material/show_chart:", layout="wide")
 ui.inject_css()
 
-PARAM_NAMES = {"hidden": "hidden size", "d_model": "model size", "layers": "layers"}
+PARAM_NAMES = {"hidden": "hidden size", "d_model": "model size", "layers": "layers", "alpha": "penalty"}
 
 
 class StatusHandler(logging.Handler):
@@ -35,14 +36,14 @@ class StatusHandler(logging.Handler):
         self.status.write(record.getMessage())
 
 
-def run_pipeline(ticker: str, years: int) -> bool:
+def run_pipeline(ticker: str, start: date, end: date, query: str | None) -> bool:
     logger = logging.getLogger("stockpred")
     logger.setLevel(logging.INFO)
     with st.status(f"Analysing {ticker}. This takes a few minutes.", expanded=True) as status:
         handler = StatusHandler(status)
         logger.addHandler(handler)
         try:
-            run(ticker, years=years)
+            run(ticker, news_query=query, start=start, end=end)
             status.update(label=f"{ticker} analysed", state="complete", expanded=False)
             return True
         except Exception as exc:
@@ -65,7 +66,7 @@ def load_results(ticker: str, version: float) -> dict:
 
 
 def format_params(params: dict) -> str:
-    return ", ".join(f"{PARAM_NAMES.get(key, key)} {value}" for key, value in params.items())
+    return ", ".join(f"{PARAM_NAMES.get(key, key)} {value:,.0f}" for key, value in params.items())
 
 
 def day_change(closes: pd.Series) -> float:
@@ -124,7 +125,10 @@ def live_market(ticker: str, query: str) -> None:
         ui.panel_header(f"Intraday price, {day(last_trade)}", "One-minute prices. The gray line marks the previous close.")
         charts.show(charts.intraday(today, previous_close))
     with ui.panel("live_news"):
-        ui.panel_header("Latest headlines", "Scored with FinBERT and saved, so the next model run includes them.")
+        ui.panel_header("Latest headlines", (
+            "Scored with FinBERT and saved. The forecast is made at the last close, so headlines published after it "
+            "do not change it. They count toward the next trading session."
+        ))
         st.html(ui.headline_list(news) if len(news) else '<div class="fx-panel-note">No headlines in the last 24 hours.</div>')
 
 
@@ -139,13 +143,24 @@ with st.sidebar:
     ui.side_label("Analyse a new stock")
     with st.form("analyse", border=False):
         new_ticker = st.text_input("Ticker", placeholder="AAPL, MSFT, RELIANCE.NS", help="A Yahoo Finance symbol.")
-        years = st.slider("Years of history", 2, 10, HISTORY_YEARS)
+        new_query = st.text_input(
+            "News search (optional)", placeholder="Company name",
+            help="Words to search Google News for. Leave empty to use the company's name. Put an exact phrase in double quotes.",
+        )
+        today = date.today()
+        range_start = st.date_input(
+            "From", today - timedelta(days=round(365.25 * HISTORY_YEARS)), min_value=date(2005, 1, 1), max_value=today,
+            help=f"The range must cover at least {MIN_HISTORY_DAYS} days, so that enough remain for testing.",
+        )
+        range_end = st.date_input("To", today, min_value=date(2005, 1, 1), max_value=today)
         submitted = st.form_submit_button("Run analysis", type="primary", width="stretch")
     st.html(f'<div class="fx-side-foot">{about.DEPARTMENT}<br>{about.COLLEGE}</div>')
 
 if submitted and new_ticker.strip():
     ticker = new_ticker.strip().upper()
-    if run_pipeline(ticker, years):
+    if (range_end - range_start).days < MIN_HISTORY_DAYS:
+        st.error(f"Choose a longer date range: at least {MIN_HISTORY_DAYS} days (about two years) between From and To.")
+    elif run_pipeline(ticker, range_start, range_end, new_query.strip() or None):
         st.session_state["ticker"] = ticker
 
 analysed = sorted(p.name for p in ARTIFACTS_DIR.glob("*") if (p / "summary.json").exists())
@@ -165,7 +180,11 @@ with picker:
 results = every[ticker]
 summary, dataset = results["summary"], results["dataset"]
 comparison = pd.DataFrame(summary["comparison"]).sort_values("RMSE", ignore_index=True)
-best = comparison.iloc[0]
+if "Skill" not in comparison:
+    st.warning(f"The saved results for {ticker} come from an older version. Run its analysis again to see them.")
+    st.stop()
+naive = comparison[comparison["model"] == evaluate.NAIVE].iloc[0]
+baseline_result, baseline_text = evaluate.verdict(comparison)
 news = db.load_news(ticker, summary["news_query"], since=pd.Timestamp(summary["start"]))
 last_close, forecast = summary["last_close"], summary["forecast"]
 
@@ -177,7 +196,7 @@ with left:
         f'<div class="fx-price-line"><span class="fx-price">{last_close:,.2f}</span>'
         f'<span class="fx-change">{pct(day_change(dataset["Close"]))}</span></div>'
         f'<div class="fx-meta">Close on {day(summary["as_of"])}<br>'
-        f'{len(dataset):,} trading days of prices and news for "{escape(summary["news_query"])}"</div>'
+        f'{len(dataset):,} trading days of prices. News search: {escape(summary["news_query"])}</div>'
     )
 with right:
     charts.show(charts.price_outlook(dataset, forecast))
@@ -185,10 +204,16 @@ with right:
 st.html(
     ui.figures([
         *[(f"{name} forecast", f"{price:,.2f}", f"{pct(price / last_close - 1)} next session") for name, price in forecast.items()],
-        ("Most accurate model", best["model"], f"RMSE {best['RMSE']:.2f}, {best['features']}"),
+        ("Naive baseline", baseline_result, "predicts no change from today"),
         ("Headlines analysed", f"{len(news):,}", f"on {int(dataset['sentiment'].ne(0).sum()):,} trading days"),
     ])
 )
+missing, weeks = summary.get("news_weeks_missing", 0), summary.get("news_weeks", 0)
+if missing > MAX_MISSING_NEWS * weeks:
+    st.warning(
+        f"{missing} of {weeks} weeks of headlines could not be collected and count as neutral days. "
+        "Run the analysis again to retry them."
+    )
 st.html('<div style="height:20px"></div>')
 
 tab_pred, tab_live, tab_news, tab_compare, tab_shap, tab_about = st.tabs(
@@ -209,14 +234,16 @@ with tab_pred:
         ui.figures(
             [("Test period", f"{len(predictions)}<small>days</small>", f"{start} to {end}")]
             + [
-                (name, f"{main.loc[name, 'RMSE']:.2f}<small>RMSE</small>", f"MAE {main.loc[name, 'MAE']:.2f}, R² {main.loc[name, 'R2']:.3f}")
+                (name, f"{main.loc[name, 'RMSE']:.2f}<small>RMSE</small>", f"MAE {main.loc[name, 'MAE']:.2f}, {pct(main.loc[name, 'Skill'])} skill")
                 for name in MODELS
             ]
+            + [("Naive baseline", f"{naive['RMSE']:.2f}<small>RMSE</small>", f"MAE {naive['MAE']:.2f}, tomorrow = today")]
         )
     )
     st.html('<div style="height:16px"></div>')
     with ui.panel("prediction"):
-        ui.panel_header("Closing price over the test period", "The bold line is the actual close. Gray lines are the predictions: solid for LSTM, dotted for Transformer.")
+        ui.panel_header("Closing price over the test period", "The bold line is the actual close. Gray lines are the predictions: solid for LSTM, dotted for Transformer. "
+                        "They follow the actual line closely because each one starts from the previous day's close, not because they foresee the moves.")
         charts.show(charts.prediction(predictions))
 
 # ---------------------------------------------------------------- live market
@@ -249,35 +276,46 @@ with tab_news:
 
 # ---------------------------------------------------------------- model comparison
 with tab_compare:
-    rmse = comparison.pivot(index="model", columns="features", values="RMSE")
     effects = [
-        f"{'lowered' if row['with sentiment'] < row['without sentiment'] else 'raised'} the {model} error by "
-        f"{abs(row['with sentiment'] - row['without sentiment']):.2f}"
-        for model, row in rmse.iterrows()
+        f"{'lowered' if effect['change'] < 0 else 'raised'} the {model} error by {abs(effect['change']):.2%}"
+        + ("" if effect["p_value"] < SIGNIFICANCE else " (within chance)")
+        for model, effect in summary["sentiment_effect"].items()
     ]
-    ui.section(
-        "Model comparison",
-        f"The <b>{best['model']} {best['features']}</b> has the lowest test error, with an RMSE of {best['RMSE']:.2f}. "
-        f"Adding news sentiment {' and '.join(effects)}.",
-    )
+    ui.section("Model comparison", f"<b>{baseline_text}</b> Adding news sentiment {', '.join(effects[:-1])} and {effects[-1]}.")
     with ui.panel("ranking"):
-        ui.panel_header("Test results", "MAE and RMSE are in price units, lower is better. R² closer to 1 is better.")
+        ui.panel_header(
+            "Test results",
+            "The naive baseline predicts that tomorrow's close equals today's. Skill is how much lower a model's RMSE is than "
+            "the baseline's: above 0 is better. R² on price is close to 1 for every row, the baseline included, "
+            "because prices move little in a day. A high value is expected even without skill, so look at skill and "
+            "R² on returns instead. "
+            f"Always predicting a rise gets the direction right on {summary['up_rate']:.1%} of these days.",
+        )
         st.html(
             ui.table(
-                [("Rank", ""), ("Model", ""), ("Features", ""), ("Tuned settings", "muted"), ("MAE", "num"), ("RMSE", "num"), ("R²", "num")],
+                [("Rank", ""), ("Model", ""), ("Features", ""), ("Tuned settings", "muted"), ("MAE", "num"), ("RMSE", "num"), ("Skill", "num"),
+                 ("Direction", "num"), ("R² returns", "num"), ("R² price", "num")],
                 [
                     (
-                        [str(rank), row.model, row.features, format_params(row.params), f"{row.MAE:.3f}", f"{row.RMSE:.3f}", f"{row.R2:.4f}"],
-                        "best" if rank == 1 else "",
+                        [
+                            str(rank), row.model, row.features, format_params(row.params), f"{row.MAE:.3f}",
+                            f"{row.RMSE:.3f}" + ("" if pd.isna(row.RMSE_seed_std) else f" ± {row.RMSE_seed_std:.3f}"), pct(row.Skill),
+                            "" if pd.isna(row.Direction) else f"{row.Direction:.1%}", f"{row.R2_return:.3f}", f"{row.R2:.4f}",
+                        ],
+                        "best" if row.model == evaluate.NAIVE else "",
                     )
                     for rank, row in enumerate(comparison.itertuples(), 1)
                 ],
             )
         )
+        st.html(
+            f'<div class="fx-panel-note">LSTM and Transformer were each trained from {len(SEEDS)} random starts and their forecasts averaged. '
+            "The ± is how much RMSE varied between those starts. Differences smaller than that mean little.</div>"
+        )
     left, right = st.columns(2)
     for col, metric, title in [(left, "MAE", "Mean absolute error"), (right, "RMSE", "Root mean squared error")]:
         with col, ui.panel(f"error_{metric}"):
-            ui.panel_header(title, "Bold bars use news sentiment, gray bars do not.")
+            ui.panel_header(title, "Bold bars use news sentiment, gray bars do not. The line marks the naive baseline.")
             charts.show(charts.error_bars(comparison, metric))
 
     tuning = pd.DataFrame(summary["tuning"]).sort_values(["model", "features", "val_loss"], ignore_index=True)

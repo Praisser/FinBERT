@@ -9,7 +9,8 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from .config import BATCH_SIZE, EPOCHS, LEARNING_RATE, PATIENCE, SEED, WINDOW
+from .baselines import flatten, tune_ridge
+from .config import BATCH_SIZE, EPOCHS, LEARNING_RATE, PATIENCE, SEED, SEEDS, WINDOW
 from .dataset import SequenceData
 
 
@@ -72,6 +73,41 @@ def tune(model_cls: type[nn.Module], data: SequenceData, space: dict[str, list])
     for trial in trials:
         trial["selected"] = trial["params"] == params
     return Tuned(model, params, trials)
+
+
+class Ensemble(nn.Module):
+    """Averages the predictions of the same network trained from different random seeds."""
+
+    def __init__(self, members: list[nn.Module]):
+        super().__init__()
+        self.members = nn.ModuleList(members)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.stack([member(x) for member in self.members]).mean(dim=0)
+
+
+@dataclass
+class Fit:
+    params: dict
+    trials: list[dict]
+    test_returns: np.ndarray   # predicted log returns over the test period, shape (seeds, days)
+    model: Ensemble | None     # None for the ridge baseline
+
+
+def fit_ridge(data: SequenceData) -> Fit:
+    model, params, trials = tune_ridge(data)
+    return Fit(params, trials, data.to_return(model.predict(flatten(data.X_test)))[None], None)
+
+
+def fit_network(model_cls: type[nn.Module], data: SequenceData, space: dict[str, list]) -> Fit:
+    """Tune, then train the chosen setting again from each seed, so results do not hang on one lucky start."""
+    tuned = tune(model_cls, data, space)
+    members = []
+    for seed in SEEDS:
+        torch.manual_seed(seed)
+        members.append(train(model_cls(data.X_train.shape[2], WINDOW, **tuned.params), data)[0])
+    test_returns = np.stack([data.to_return(predict(member, data.X_test)) for member in members])
+    return Fit(tuned.params, tuned.trials, test_returns, Ensemble(members).eval())
 
 
 @torch.no_grad()

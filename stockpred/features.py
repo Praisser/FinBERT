@@ -3,9 +3,7 @@
 import numpy as np
 import pandas as pd
 
-from .config import MARKET_FEATURES, SENTIMENT_FEATURES, TARGET
-
-MARKET_CLOSE_HOUR = 16  # US/Eastern
+from .config import MARKET_FEATURES, NEWS_TIMEZONE, SENTIMENT_FEATURES, TARGET, WARMUP_ROWS, Exchange
 
 
 def technical_indicators(prices: pd.DataFrame) -> pd.DataFrame:
@@ -38,15 +36,15 @@ def rsi(close: pd.Series, period: int) -> pd.Series:
     return 100 - 100 / (1 + gain / loss)
 
 
-def daily_sentiment(news: pd.DataFrame, trading_days: pd.DatetimeIndex) -> pd.Series:
+def daily_sentiment(news: pd.DataFrame, trading_days: pd.DatetimeIndex, exchange: Exchange) -> pd.Series:
     """Average headline sentiment (positive - negative) per trading day; 0 on days without news.
 
     Each headline is assigned to the first trading session that closes after it
     was published, so a prediction made at a day's close never sees later news.
     """
-    published = news["published"].dt.tz_convert("America/New_York")
-    after_close = (published.dt.hour >= MARKET_CLOSE_HOUR).astype(int)
-    day = published.dt.tz_localize(None).dt.normalize() + pd.to_timedelta(after_close, unit="D")
+    published = _latest_possible_time(news["published"]).dt.tz_convert(exchange.timezone).dt.tz_localize(None)
+    day = published.dt.normalize()
+    day += pd.to_timedelta((published.dt.time >= exchange.close).astype(int), unit="D")
 
     pos = trading_days.searchsorted(day)
     in_range = pos < len(trading_days)
@@ -60,13 +58,25 @@ def daily_sentiment(news: pd.DataFrame, trading_days: pd.DatetimeIndex) -> pd.Se
     return daily.astype(float).rename("sentiment")
 
 
+def _latest_possible_time(published: pd.Series) -> pd.Series:
+    """Move headlines that have a date but no time to the end of that day.
+
+    Google News stamps most older headlines with exactly midnight Pacific time. Apple's results,
+    released after the close, carry a stamp from before the open. Reading that as a real time
+    would let a prediction use news from after the close it is made at.
+    """
+    local = published.dt.tz_convert(NEWS_TIMEZONE)
+    return local.where(local != local.dt.normalize(), local + pd.DateOffset(days=1))
+
+
 def build_dataset(prices: pd.DataFrame, sentiment: pd.Series) -> pd.DataFrame:
     """One row per trading day: OHLCV, indicators, sentiment and the next-day target.
 
-    The last row has no target; it is the input for the next-day forecast.
+    The last row has no target; it is the input for the next-day forecast. The first
+    WARMUP_ROWS are left out, because the indicators have not settled there yet.
     """
     data = prices.join(technical_indicators(prices)).join(sentiment)
     features = MARKET_FEATURES + SENTIMENT_FEATURES
     data[features] = data[features].replace([np.inf, -np.inf], np.nan).ffill()
     data[TARGET] = data["return"].shift(-1)
-    return data.dropna(subset=features)  # drops the indicator warm-up rows
+    return data.iloc[WARMUP_ROWS:].dropna(subset=features)

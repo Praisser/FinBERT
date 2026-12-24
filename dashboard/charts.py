@@ -12,6 +12,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from stockpred.config import FEATURE_LABELS
+from stockpred.evaluate import NAIVE
 
 INK = "#010101"  # placeholder, repainted by style.css
 GRAY = "#8c8c8c"
@@ -101,18 +102,23 @@ def price_and_sentiment(data: pd.DataFrame) -> go.Figure:
 
 
 def error_bars(comparison: pd.DataFrame, metric: str) -> go.Figure:
-    """One error metric per model, with sentiment in ink and without it in gray."""
+    """One error metric per model, with sentiment in ink and without it in gray, and the naive baseline as a line."""
     fig = go.Figure()
-    for features, group in comparison.groupby("features", sort=False):
+    models, baseline = comparison[comparison["model"] != NAIVE], comparison.loc[comparison["model"] == NAIVE, metric].item()
+    for features, group in models.groupby("features", sort=False):
         fig.add_bar(
             y=group["model"], x=group[metric], name=str(features).capitalize(), orientation="h",
             marker_color=INK if features == "with sentiment" else GRAY,
-            text=group[metric], texttemplate="%{x:.2f}", textposition="outside", cliponaxis=False,
+            text=group[metric], texttemplate="  %{x:.2f}", textposition="outside", cliponaxis=False,
             hovertemplate=f"%{{y}}, {features}: %{{x:.3f}}<extra></extra>",
         )
     fig.update_xaxes(range=[0, comparison[metric].max() * 1.2], title_text=f"{metric}, lower is better")
-    fig.update_yaxes(autorange="reversed")
-    return _style(fig, 240, barmode="group", bargap=0.35, bargroupgap=0.1)
+    fig.update_yaxes(range=[models["model"].nunique() - 0.2, -0.5])  # first model on top, room for the baseline's label below
+    fig.add_vline(
+        x=baseline, line_width=1.5, line_dash="dash", line_color=INK,
+        annotation_text=f" Naive {baseline:.2f}", annotation_position="bottom right", annotation_font=dict(color=GRAY, size=11),
+    )
+    return _style(fig, 300, barmode="group", bargap=0.35, bargroupgap=0.1)
 
 
 def importance(shap_values: pd.DataFrame) -> go.Figure:
